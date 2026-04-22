@@ -13,6 +13,23 @@ pip install torch torchaudio transformers jiwer pesq pystoi pandas matplotlib nu
 ```
 
 ---
+## Data & Reproducibility (`data/` folder)
+To ensure exact mathematical reproducibility of the claims in the paper, all raw experimental outputs and the target dataset slice are provided in the `data/` directory.
+
+* **`100-utterances_list.csv`**
+  * **Description:** The exact list of 100 LibriSpeech `test-clean` File IDs and their original texts used across all experiments. Using this list ensures complete alignment with the paper's dataset.
+* **`batch_results_wav2vec2.csv`**
+  * **Paper Mapping:** Experiment 1 (Pareto Sweep) $\rightarrow$ **Section V-A** and **Table I**.
+  * **Description:** The core dataset establishing PhaseCloak's efficacy. Contains metrics (PESQ, STOI, SNR, Leakage) across the 5-step phase budget ($\gamma$) sweep.
+* **`batch_results_baseline_time.csv`**
+  * **Paper Mapping:** Experiment 2 (Time-Domain Baseline) $\rightarrow$ **Section V-B** and **Figure 1** (or corresponding baseline figure).
+  * **Description:** Results of the standard $L_\infty$ time-domain PGD attack, demonstrating the catastrophic STOI and PESQ collapse at higher budgets ($\epsilon$).
+* **`batch_results_ablation_mid.csv`**
+  * **Paper Mapping:** Experiment 3 (CTC Ablation) $\rightarrow$ **Section V-C** and **Figure 2** (or corresponding ablation figure).
+  * **Description:** Results from forcing the targeted edits to the middle of the sentence, proving PhaseCloak's robustness against the CTC "ripple effect".
+
+---
+
 
 ## Repository Structure
 

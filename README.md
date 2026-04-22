@@ -5,7 +5,7 @@ PhaseCloak is a framework for generating targeted, intelligibility-preserving ad
 ##  Prerequisites & Hardware
 
 **Hardware Requirements:**
-* A **GPU** is heavily recommended (and practically required) for batch experiments and PGD optimizations (`07`, `08`, `09`, `12`).
+* A **GPU** is heavily recommended (and practically required) for batch experiments and PGD optimizations (programs `07`, `08`, `09`, `12`).
 
 **Python Dependencies:**
 ```bash

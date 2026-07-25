@@ -3,9 +3,146 @@
 # Description: Tests the CTC alignment "ripple effect" by forcing the targeted 
 #              edit to happen early in the sentence. Expects higher gamma 
 #              thresholds for success compared to end-of-sentence edits.
-
+#
+# === INPUT ===
+#   - Google Drive must be mounted at /content/drive
+#   - Dataset: LibriSpeech test-clean.tar.gz located at /content/drive/MyDrive/datasets/LibriSpeech/test-clean.tar.gz
+#   - Project directory: /content/drive/MyDrive/paper/PhaseCloak (must contain 02_phasecloak_core.py)
+#   - Prerequisite module: 02_phasecloak_core.py must be run first in Colab
+#   - Main experiment CSV: batch_results_wav2vec2.csv (must exist for utterance ordering)
+#   - Target model: facebook/wav2vec2-base-960h (pre-trained on LibriSpeech 960h)
+#   - Ablation parameters:
+#       * gamma_values: [0.01, 0.03, 0.05, 0.08, 0.12]
+#       * n_iters: 500 (PGD iterations per utterance per gamma)
+#       * n_fft: 400 (STFT window size)
+#       * hop_length: 160 (STFT hop length)
+#       * pgd_step_size: gamma / 10.0 (adaptive step size)
+#   - Target generation: Left-to-right (early word substitution) vs. right-to-left (end edit)
+#   - Hardware requirement: GPU (script exits if CUDA not available)
+#
+# === OUTPUT ===
+#   - CSV file: batch_results_ablation_mid.csv saved to Google Drive (/content/drive/MyDrive/paper/PhaseCloak/)
+#   - Backup CSV: /content/batch_backup_ablation_mid.csv (local disk redundancy)
+#   - CSV headers: File_ID, Gamma, CTC_Loss, Success, Orig_Text, Target_Text, Pred_Text, PESQ, STOI, SNR_dB, Leakage_Pct
+#   - Console output:
+#       * Raw CSV header (copyable for manual file creation)
+#       * Progress per utterance: [N/total] Processing: file_id [timestamp]
+#       * Original and target transcriptions
+#       * Per-gamma results: loss, success, PESQ, leakage percentage
+#       * Raw CSV row printed to stdout (manual recovery option)
+#   - Resumption: Automatically skips already processed (file_id, gamma) combinations
+#   - Output CSV is separate from main experiment to preserve original data
+#
+# === GPU REQUIREMENT ===
+#   - YES, GPU is MANDATORY (script exits if CUDA not available)
+#   - Uses: torch.device("cuda") (no CPU fallback)
+#   - All tensors and models must be on GPU for reasonable batch processing
+#   - T4 GPU recommended for Colab environment
+#
+# === PROGRAM STEPS ===
+#   Step 1: GPU Check and Dependency Installation
+#           1a. Check if CUDA is available; exit if not
+#           1b. Install pesq, pystoi, pandas
+#
+#   Step 2: Mount Google Drive (force mount if not already)
+#
+#   Step 3: Define Dataset Setup Function
+#           3a. Check if local dataset exists at /content/local_data/LibriSpeech/test-clean
+#           3b. If missing, copy test-clean.tar.gz from Drive
+#           3c. Extract tar.gz archive to LOCAL_DATA_ROOT
+#           3d. Remove tar file to save disk space
+#
+#   Step 4: Define Helper Functions
+#           4a. generate_minimal_edit_target(source_text) - ABLATION VERSION:
+#                - Split source text into words
+#                - Apply word substitution dictionary (ME<->YOU, HE<->SHE, etc.)
+#                - Scan from LEFT-TO-RIGHT (0 to len) instead of right-to-left
+#                - Fallback: change first word to "TEST" or insert "NOW" at beginning
+#                - Return modified text as target
+#           4b. compute_metrics(clean_wave, adv_wave, sr=16000):
+#                - Convert tensors to numpy
+#                - Compute PESQ (wideband), STOI, SNR
+#                - Return tuple: (PESQ, STOI, SNR_dB)
+#
+#   Step 5: Define run_batch_evaluation() - Main Harness
+#           5a. Setup local data (extract dataset if missing)
+#           5b. Initialize device (GPU only)
+#           5c. Define output CSV paths (Drive + local backup) for ablation data
+#           5d. Write CSV headers if files don't exist
+#           5e. Load existing results from Drive CSV:
+#                - Read CSV with pandas
+#                - Build processed_states set: {(file_id, gamma)}
+#                - Print number of completed sweeps found
+#           5f. Load Wav2Vec 2.0 model and processor
+#           5g. Load utterances in EXACT ORDER from main experiment:
+#                - Read main CSV: batch_results_wav2vec2.csv
+#                - Extract unique File_IDs in the order they appear (preserves main experiment sequence)
+#                - Build lookup dictionary from local directory: {file_id: (flac_path, text)}
+#                - Reconstruct utterances list using main CSV order
+#                - Print number of matching utterances loaded
+#           5h. For each utterance (file_id, flac_path, orig_text):
+#               5h1. Skip if all gamma values already processed for this file_id
+#               5h2. Load audio and resample to 16kHz
+#               5h3. Generate target_text using left-to-right ablation target generator
+#               5h4. Tokenize target for CTC loss
+#               5h5. Compute STFT: mag_orig, phase_orig
+#               5h6. Detach mag and phase (no gradients)
+#               5h7. Compute masking threshold
+#               5h8. For each gamma value in gamma_values:
+#                   5h8a. Skip if (file_id, gamma) already in processed_states
+#                   5h8b. Compute delta_max (phase budget) with compute_phase_budget()
+#                   5h8c. Initialize phase_delta (requires_grad=True)
+#                   5h8d. Set pgd_step_size = gamma / 10.0
+#                   5h8e. Optimization Loop (n_iters=500):
+#                        - Zero gradients manually
+#                        - Differentiable synthesis: istft_synthesis()
+#                        - Wav2Vec2 normalization: zero-mean unit-variance
+#                        - ASR forward pass with CTC loss
+#                        - Backpropagate
+#                        - Sign gradient descent update
+#                        - Project to [-delta_max, delta_max]
+#                   5h8f. Evaluation (with torch.no_grad()):
+#                        - Synthesize final adversarial waveform
+#                        - Decode with standard Wav2Vec2 pipeline
+#                        - Compute success (exact match with target)
+#                        - Compute magnitude leakage (relative Frobenius error)
+#                        - Compute PESQ, STOI, SNR metrics
+#                   5h8g. Create pandas row DataFrame
+#                   5h8h. Convert row to raw CSV string
+#                   5h8i. Write to both Drive CSV and local backup:
+#                        - Open in append mode, write row, flush, fsync
+#                        - Call os.sync() for Drive FUSE force flush
+#                   5h8j. Print to console:
+#                        - Per-gamma summary (loss, success, PESQ, leakage)
+#                        - Raw CSV row (stdout backup for manual recovery)
+#           5i. Print completion message
+#
+#   Step 6: Main Execution
+#           6a. Set TOKENIZERS_PARALLELISM="false" to suppress warnings
+#           6b. Call run_batch_evaluation()
+#
+# === KEY DESIGN NOTES ===
+#   - Ablation study: Compare early vs. late edits (CTC alignment ripple effect)
+#   - Left-to-right target generation forces edit at beginning of sentence
+#   - Expects higher gamma thresholds for success compared to end-of-sentence edits
+#   - Output saved to separate CSV (batch_results_ablation_mid.csv) to preserve main data
+#   - Uses EXACT SAME utterance order as main experiment (reads from main CSV)
+#   - Deterministic ordering: main CSV File_ID order preserved
+#   - GPU mandatory for batch processing speed
+#   - Aggressive Drive FUSE flushing: os.fsync() + os.sync() after every row
+#   - Dual-write: Drive CSV + local backup CSV (redundancy)
+#   - Raw CSV strings printed to stdout for manual recovery if Drive sync fails
+#   - Resumption: Skips already processed (file_id, gamma) combinations
+#   - All metrics computed: Success, PESQ, STOI, SNR, Magnitude Leakage
+#   - CTC loss tracked per gamma to monitor optimization convergence
+#   - Timestamp logging for each utterance to track progress over time
+#
 # Pre-requisite: Run 02_phasecloak_core.py
-# Hardware : GPU
+# Hardware: GPU (T4 recommended for Colab)
+#
+# Change Log:
+#   - Version 1.1: Added left-to-right target generation, synchronization with main experiment CSV,
+#                  timestamp logging, and aggressive Drive FUSE flushing.
 
 !pip install pesq pystoi pandas
 
@@ -22,6 +159,13 @@ from transformers import Wav2Vec2Processor, Wav2Vec2ForCTC
 from pesq import pesq
 from pystoi import stoi
 from datetime import datetime
+
+if not torch.cuda.is_available():
+    print("\n[ERROR] GPU not detected!")
+    print("This script requires a GPU")
+    print("Please switch your Colab runtime to a T4 GPU and rerun.")
+    sys.exit(1)
+print("CUDA available: True. Proceeding...")
 
 
 # --- 1. FORCED DRIVE MOUNTING ---

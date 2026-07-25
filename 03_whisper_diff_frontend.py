@@ -4,6 +4,86 @@
 #              feature extraction pipeline of WhisperProcessor (padding, STFT, 
 #              custom mel filterbank multiplication, and dynamic range compression)
 #              while maintaining a fully connected autograd graph.
+#
+# === INPUT ===
+#   - Waveform tensor of shape (batch, time) with variable length (any duration)
+#   - Model ID: "openai/whisper-small" (default, can be changed)
+#   - Device: CPU or CUDA (auto-detected during unit tests)
+#   - Sample rate: 16000 Hz (fixed, Whisper requirement)
+#   - Expected input duration: Up to 30 seconds (480,000 samples)
+#
+# === OUTPUT ===
+#   - Log-mel spectrogram tensor of shape (batch, 80, 3000)
+#       * 80: Number of mel filterbanks
+#       * 3000: Number of time frames (30 seconds at 16000 Hz with hop_length=160)
+#   - Fully differentiable output with gradients preserved through all operations
+#   - Unit test outputs:
+#       * test_frontend_match(): Prints max absolute difference vs. HuggingFace processor
+#       * test_gradient_flow(): Prints gradient norm to verify backpropagation
+#
+# === GPU REQUIREMENT ===
+#   - GPU is optional but recommended for faster processing
+#   - Falls back to CPU if CUDA is unavailable
+#   - All tensor operations are device-agnostic (uses self.device)
+#   - Unit tests auto-detect and use GPU if available
+#
+# === PROGRAM STEPS ===
+#   Step 1: Class Definition - WhisperDifferentiableFrontend(nn.Module)
+#           1a. __init__(): Initialize frontend with:
+#               - Load WhisperProcessor to extract exact mel filterbank (201, 80)
+#               - Register mel_filters as buffer (moves with module)
+#               - Create Hann window (n_fft=400) as buffer
+#               - Set constants: sample_rate=16000, n_fft=400, hop_length=160
+#           1b. forward(waveform): Main processing pipeline:
+#               1b1. Pad/trim waveform to exactly 30 seconds (480,000 samples)
+#               1b2. Apply reflection padding (n_fft//2 on both sides) for STFT alignment
+#               1b3. Compute STFT with center=False (manual padding done)
+#               1b4. Calculate magnitude spectrum with epsilon (1e-8) to prevent NaN gradients
+#               1b5. Drop the 3001st frame to match Whisper's 3000-frame expectation
+#               1b6. Compute power spectrum (magnitude^2)
+#               1b7. Apply mel filterbank: matmul(mel_filters.T, power_spec)
+#                     - Transpose mel_filters from (201,80) to (80,201)
+#               1b8. Apply log10 with clamping (min=1e-10) to prevent log(0)
+#               1b9. Dynamic range compression: 
+#                     - Compute max over mel and time dimensions
+#                     - Apply clamp: max(log_spec, max_val - 8.0)
+#               1b10. Final scaling: (log_spec + 4.0) / 4.0
+#               1b11. Return log-mel spectrogram (batch, 80, 3000)
+#
+#   Step 2: Unit Test - test_frontend_match()
+#           2a. Generate dummy 5-second random waveform
+#           2b. Process with HuggingFace WhisperProcessor (NumPy, breaks graph)
+#           2c. Process with differentiable frontend (PyTorch, preserves graph)
+#           2d. Compare outputs: compute max absolute difference
+#           2e. Assert difference < 1e-4 (pass/fail with tolerance)
+#
+#   Step 3: Unit Test - test_gradient_flow()
+#           3a. Create dummy STFT representation (magnitude + phase)
+#           3b. Create delta tensor with requires_grad=True (phase perturbation)
+#           3c. Apply perturbation to phase: perturbed_phase = phase + delta
+#           3d. Reconstruct complex STFT: real = mag*cos(phase), imag = mag*sin(phase)
+#           3e. Perform iSTFT to get adversarial waveform
+#           3f. Pass through differentiable frontend to get log-mel
+#           3g. Create dummy loss = log_mel.sum()
+#           3h. Backpropagate: dummy_loss.backward()
+#           3i. Verify gradient flows to delta:
+#                - Check delta.grad is not None
+#                - Check gradient norm > 0 and not NaN
+#                - Print pass/fail status
+#
+#   Step 4: Main Execution (when script run directly)
+#           4a. Set TOKENIZERS_PARALLELISM="false" to suppress warnings
+#           4b. Run test_frontend_match()
+#           4c. Run test_gradient_flow()
+#
+# === KEY DESIGN NOTES ===
+#   - The mel filterbank from HuggingFace is stored as (201, 80) and transposed during forward
+#   - Careful handling of STFT frames: Whisper expects exactly 3000 frames (not 3001)
+#   - Reflection padding ensures frame alignment without center=True
+#   - Epsilon addition (1e-8) prevents division-by-zero and NaN gradients
+#   - All operations use PyTorch primitives, maintaining full autograd graph
+#   - No detached operations (except for HF comparison in unit tests)
+#
 # Change Log:
 #   - Version 1.0: Initial implementation with numerical validation and gradient checks.
 #   - Version 1.1: Fixed tensor dimension mismatch in matmul by retaining the full 201-bin STFT output.

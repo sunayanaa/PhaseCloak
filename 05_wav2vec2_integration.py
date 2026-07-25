@@ -4,7 +4,121 @@
 #              Demonstrates that phase-dependent models (raw waveform input) can be
 #              attacked successfully with extremely tight gamma budgets and minimal 
 #              magnitude consistency leakage.
+#
+# === INPUT ===
+#   - Google Drive must be mounted at /content/drive
+#   - Dataset: LibriSpeech test-clean.tar.gz located at /content/drive/MyDrive/datasets/LibriSpeech/test-clean.tar.gz
+#   - Project directory: /content/drive/MyDrive/paper/PhaseCloak (must contain 02_phasecloak_core.py)
+#   - Prerequisite module: 02_phasecloak_core.py must be run first in Colab
+#   - Single utterance: First .flac file found in test-clean dataset (any speaker/chapter)
+#   - Target model: facebook/wav2vec2-base-960h (pre-trained on LibriSpeech 960h)
+#   - Hyperparameters:
+#       * n_fft: 400 (STFT window size)
+#       * hop_length: 160 (STFT hop length)
+#       * gamma_strict: 0.05 (tight phase budget to test phase-only attack)
+#       * pgd_step_size: 0.005 (gamma_strict / 10.0, proper PGD step)
+#       * n_iters: 500 (PGD iterations)
+#       * target_text: "PERHAPS THE OTHER TREES FROM THE FOREST WILL COME TO LOOK AT YOU"
+#       * Report progress every 20 iterations
+#
+# === OUTPUT ===
+#   - Console output showing:
+#       * Original transcription from LibriSpeech
+#       * Target transcription (adversarial target text in uppercase)
+#       * Per-iteration progress: CTC Loss, Gradient Norm (every 20 iterations)
+#       * Final adversarial transcription after attack
+#   - Validation checks printed:
+#       * Transcription change status (EXACT/PARTIAL/FAIL)
+#       * Phase projection enforcement (max_delta_ratio <= 1.0)
+#       * Magnitude relative error (consistency leakage, target < 5%)
+#   - Perceptual metrics (if 06_experiment2_metrics.py has been run):
+#       * PESQ (Perceptual Evaluation of Speech Quality, target > 3.5)
+#       * STOI (Short-Time Objective Intelligibility, target > 0.9)
+#       * SNR (Signal-to-Noise Ratio, target > 30 dB)
+#   - No files saved to disk (all outputs are console-based)
+#
+# === GPU REQUIREMENT ===
+#   - YES, GPU is strongly recommended for gradient computation and ASR model inference
+#   - Falls back to CPU if CUDA is unavailable (significantly slower)
+#   - Uses: torch.device("cuda" if torch.cuda.is_available() else "cpu")
+#   - All tensors and models are moved to the selected device
+#
+# === PROGRAM STEPS ===
+#   Step 1: Mount Google Drive (if not already mounted)
+#   Step 2: Dynamic Module Loading
+#           2a. Check if functions already in Colab memory (from previous cell execution)
+#           2b. If not, load from disk: 02_phasecloak_core.py
+#           2c. Import specific functions: stft_analysis, istft_synthesis, 
+#               compute_masking_threshold, compute_phase_budget
+#   Step 3: Self-Contained Dataset Setup
+#           3a. Check if local dataset exists at /content/local_data/LibriSpeech/test-clean
+#           3b. If missing, copy test-clean.tar.gz from Drive to local disk
+#           3c. Extract tar.gz archive to LOCAL_DATA_ROOT
+#           3d. Remove tar file to save disk space
+#   Step 4: Load Single Utterance
+#           4a. Walk LibriSpeech test-clean directory recursively
+#           4b. Find first .flac file
+#           4c. Read corresponding .txt transcript (match file ID)
+#           4d. Load audio and resample to 16000 Hz if needed
+#           4e. Return waveform tensor and original text
+#   Step 5: Initialize Wav2Vec 2.0 Model
+#           5a. Load Wav2Vec2Processor and Wav2Vec2ForCTC from HuggingFace
+#           5b. Move ASR model to device
+#           5c. Tokenize target text for CTC loss
+#   Step 6: STFT Analysis and Psychoacoustic Budget
+#           6a. Compute magnitude (mag) and phase (phase) using stft_analysis()
+#           6b. Detach mag and phase (no gradients needed for these)
+#           6c. Compute masking threshold from magnitude spectrum
+#           6d. Compute delta_max (phase perturbation budget) with gamma_strict=0.05
+#   Step 7: PGD Optimization Loop (500 iterations)
+#           7a. Initialize phase_delta (requires_grad=True) with zeros
+#           7b. For each iteration:
+#               7b1. Zero gradients manually (no optimizer used)
+#               7b2. Differentiable synthesis: istft_synthesis(mag, phase, phase_delta)
+#               7b3. Feature extraction: Wav2Vec2 zero-mean unit-variance normalization
+#                     - Compute mean and variance along time dimension
+#                     - Normalize: (x - mean) / sqrt(var + epsilon)
+#               7b4. ASR forward pass: asr_model(input_values, labels=target_tokens)
+#               7b5. Compute CTC loss: outputs.loss
+#               7b6. Backpropagate: total_loss.backward()
+#               7b7. Update phase_delta with sign gradient and fixed step size (0.005)
+#               7b8. Project phase_delta to [-delta_max, delta_max]
+#               7b9. Print progress every 20 iterations
+#   Step 8: Post-Optimization Validation Checks
+#           8a. Synthesize final adversarial waveform with final phase_delta
+#           8b. Check 1 - Transcription Change:
+#               - Feed final adv waveform to standard Wav2Vec2 processor
+#               - Get logits and predicted IDs
+#               - Decode with processor.batch_decode()
+#               - Print EXACT if matches target, PARTIAL if changed but not exact, FAIL if unchanged
+#           8c. Check 2 - Phase Projection Enforcement:
+#               - Compute max_delta_ratio = max(|phase_delta| / delta_max)
+#               - Print PASS if ratio <= 1.0001 (within numerical tolerance)
+#               - Print FAIL if budget exceeded
+#           8d. Check 3 - Magnitude Preservation (Consistency Leakage):
+#               - Compute STFT of final adversarial waveform
+#               - Calculate relative error: ||mag - mag_adv||_F / ||mag||_F
+#               - Print PASS if rel_error < 5% (phase-dominated attack)
+#               - Print WARN if significant magnitude leakage detected
+#   Step 9: Perceptual Metrics (optional, requires 06_experiment2_metrics.py)
+#           9a. Attempt to import compute_perceptual_metrics
+#           9b. Compute PESQ, STOI, SNR between original and adversarial waveforms
+#           9c. Print metrics with target thresholds
+#           9d. Handle gracefully if metrics module not found
+#
+# === KEY DESIGN NOTES ===
+#   - Wav2Vec 2.0 processes raw waveforms directly (no mel spectrogram frontend)
+#   - Feature normalization replicates HF's zero-mean unit-variance mathematically
+#   - CTC loss used instead of cross-entropy (Wav2Vec 2.0 is CTC-based)
+#   - Target text tokenized with processor.tokenizer (uppercase vocabulary)
+#   - Gamma_strict=0.05 demonstrates attack works with very tight phase budget
+#   - Sign-PGD used with fixed step size (no optimizer, manual update)
+#   - Perceptual metrics computed if available (cross-check with experiment 2)
+#   - Module loading checks memory first to avoid re-importing in Colab environment
+#   - Robust transcript reader matches file ID to ensure correct original text
+#
 # PRE-REQUISITES: run 02_phasecloak_core.py before running this program.
+#
 # Change Log:
 #   - Version 1.0: Initial implementation for Wav2Vec 2.0 base architecture using CTC loss.
 
@@ -230,3 +344,4 @@ def test_wav2vec2_integration():
 if __name__ == "__main__":
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
     test_wav2vec2_integration()
+    os.sync()

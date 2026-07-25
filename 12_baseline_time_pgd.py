@@ -1,9 +1,156 @@
-# 12_baseline_time_pgd.py
-# This  uses the  test-clean audio, the  same Wav2Vec 2.0 model, the  same end-of-sentence pronoun swap, and the  same evaluation metrics (PESQ, STOI, SNR).
-# Instead of sweeping the phase budget $\gamma$, it sweeps the time-domain amplitude budget $\epsilon$ across {0.001, 0.002, 0.005, 0.010, 0.020}.
-# Hardware : GPU needed
-# PRE-Requisite : modules pesq and pystoi. 
-# Also run 02_phasecloak_core.py first 
+# Program Name: 12_baseline_time_pgd.py
+# Version: 1.0
+# Description: Time-domain PGD baseline for PhaseCloak comparison. This script
+#              uses the test-clean audio, the same Wav2Vec 2.0 model, the same
+#              end-of-sentence pronoun swap, and the same evaluation metrics
+#              (PESQ, STOI, SNR). Instead of sweeping the phase budget γ,
+#              it sweeps the time-domain amplitude budget ε across
+#              {0.001, 0.002, 0.005, 0.010, 0.020}.
+#
+# === INPUT ===
+#   - Google Drive must be mounted at /content/drive
+#   - Dataset: LibriSpeech test-clean.tar.gz located at /content/drive/MyDrive/datasets/LibriSpeech/test-clean.tar.gz
+#   - Main experiment CSV: batch_results_wav2vec2.csv (for utterance ordering)
+#   - Project directory: /content/drive/MyDrive/paper/PhaseCloak (must contain 02_phasecloak_core.py)
+#   - Target model: facebook/wav2vec2-base-960h (pre-trained on LibriSpeech 960h)
+#   - Baseline parameters:
+#       * EPSILON_VALUES: [0.001, 0.002, 0.005, 0.010, 0.020] (amplitude budget)
+#       * n_iters: 500 (PGD iterations per utterance per epsilon)
+#       * step_size: epsilon / 10.0 (adaptive step size)
+#       * Audio clip: [-1.0, 1.0] (time-domain amplitude constraint)
+#   - Hardware requirement: GPU (script exits if CUDA not available)
+#
+# === OUTPUT ===
+#   - CSV file: batch_results_baseline_time.csv saved to Google Drive (/content/drive/MyDrive/paper/PhaseCloak/)
+#   - CSV headers: File_ID, Epsilon, Success (Yes/No), PESQ, STOI, SNR_dB
+#   - Console output:
+#       * Progress per utterance: [N/total] Processing: file_id (timestamp)
+#       * Per-epsilon status: "Running Epsilon=X..." or "Already done! Skipping."
+#   - Resumption: Automatically skips already processed (file_id, epsilon) combinations
+#   - Output CSV is separate from main phase-based experiments
+#
+# === GPU REQUIREMENT ===
+#   - YES, GPU is MANDATORY (script exits if CUDA not available)
+#   - Uses: torch.device("cuda") (no CPU fallback)
+#   - All tensors and models must be on GPU for reasonable processing speed
+#   - T4 GPU recommended for Colab environment
+#
+# === PROGRAM STEPS ===
+#   Step 1: GPU Check
+#           1a. Check if CUDA is available; exit if not
+#
+#   Step 2: Mount Google Drive (force mount if not already)
+#
+#   Step 3: Install Dependencies
+#           3a. Install pesq, pystoi, pandas
+#
+#   Step 4: Import Required Libraries
+#
+#   Step 5: Define Configuration Constants
+#           5a. LOCAL_TEST_CLEAN_DIR: Path to extracted dataset
+#           5b. OUTPUT_CSV: Path to baseline results CSV
+#           5c. EPSILON_VALUES: [0.001, 0.002, 0.005, 0.010, 0.020]
+#           5d. TARGET_SR: 16000 Hz
+#           5e. LOCAL_DATA_ROOT and DRIVE_TEST_CLEAN: Dataset paths
+#
+#   Step 6: Define Helper Functions
+#           6a. setup_local_data():
+#                - Check if local dataset exists
+#                - If missing, copy tar.gz from Drive and extract
+#           6b. calculate_snr(clean, adversarial):
+#                - Compute noise = adversarial - clean
+#                - Calculate signal power and noise power
+#                - Return SNR in dB (10 * log10(signal_power/noise_power))
+#                - Return inf if noise_power == 0
+#           6c. generate_minimal_edit_target(processor, original_text):
+#                - Split source text into words
+#                - Apply pronoun swap dictionary (HIS<->HER, HE<->SHE, etc.)
+#                - Scan from right-to-left (end-of-sentence edit)
+#                - Fallback: append "NOW" if no substitution found
+#                - Return modified text as target
+#
+#   Step 7: Define run_time_pgd() Function
+#           7a. Move waveform and target_ids to device
+#           7b. Initialize delta (perturbation) with zeros (requires_grad=True)
+#           7c. Set step_size = epsilon / 10.0
+#           7d. Optimization Loop (n_iters=500):
+#                - Compute adversarial: x_adv = waveform + delta
+#                - Clip to [-1.0, 1.0] (amplitude constraint)
+#                - Forward pass: model(x_adv).logits
+#                - Compute CTC loss (manual, with zero_infinity=True)
+#                - Zero gradients, backpropagate
+#                - Update delta: subtract step_size * sign(gradient)
+#                - Project delta to [-epsilon, epsilon]
+#                - Zero gradient for next iteration
+#           7e. With torch.no_grad():
+#                - Compute final adversarial waveform
+#                - Clip to [-1.0, 1.0]
+#                - Get final logits and predicted text
+#           7f. Return final_adv.cpu(), pred_text
+#
+#   Step 8: Main Execution
+#           8a. Initialize device (GPU only)
+#           8b. Call setup_local_data() to ensure dataset exists
+#           8c. Input Validation: Check if test-clean directory exists and is non-empty
+#           8d. Load Wav2Vec 2.0 processor and model, move model to device
+#           8e. Set model to eval() mode
+#           8f. Resumption Logic:
+#                - If output CSV exists, load it
+#                - Build processed_states set: {(file_id, epsilon)}
+#                - Store results list from existing CSV
+#           8g. Synchronization with Main Experiment:
+#                - Read main CSV: batch_results_wav2vec2.csv
+#                - Extract unique File_IDs in the order they appear (preserves sequence)
+#                - Build lookup dictionary: {file_id: (flac_path, text)}
+#                - Reconstruct utterances list using main CSV order
+#           8h. For each utterance (file_id, flac_path, orig_text):
+#               8h1. Check if all epsilons already processed; skip if complete
+#               8h2. Load audio and resample to 16kHz
+#               8h3. Convert to mono if multi-channel (take mean)
+#               8h4. Generate target_text using end-of-sentence pronoun swap
+#               8h5. For each epsilon in EPSILON_VALUES:
+#                   8h5a. Check if (file_id, epsilon) already processed; skip
+#                   8h5b. Run time-domain PGD attack with run_time_pgd()
+#                   8h5c. Compute Success (Yes/No) based on exact text match
+#                   8h5d. Compute PESQ, STOI, SNR metrics
+#                   8h5e. Append result to results list
+#                   8h5f. Save DataFrame to CSV (incremental)
+#                   8h5g. Call os.sync() to flush to Drive
+#           8i. Print completion message
+#
+#   Step 9: Main Guard
+#           9a. Call main execution
+#
+# === KEY DESIGN NOTES ===
+#   - Baseline comparison: Time-domain PGD vs. PhaseCloak (phase-only)
+#   - Same dataset, model, target generation, and metrics as phase experiment
+#   - Sweeps amplitude budget ε instead of phase budget γ for direct comparison
+#   - Uses manual CTC loss implementation (not model.loss) for stability
+#   - zero_infinity=True prevents NaN loss when CTC alignment fails
+#   - Output CSV separate from phase experiments (batch_results_baseline_time.csv)
+#   - Uses EXACT SAME utterance order as main experiment (reads from main CSV)
+#   - GPU mandatory for batch processing speed
+#   - Incremental saving with os.sync() to prevent data loss
+#   - Resumption: Skips already processed (file_id, epsilon) combinations
+#   - Time-domain perturbation clipped to [-epsilon, epsilon] per sample
+#   - Audio clipped to [-1.0, 1.0] after each update (valid audio range)
+#   - SNR computed manually (consistent with phase experiment metric)
+#
+# Hardware: GPU needed
+# PRE-Requisite: modules pesq and pystoi.
+# Also run 02_phasecloak_core.py first
+#
+# Change Log:
+#   - Version 1.0: Initial implementation of time-domain PGD baseline.
+
+
+import sys
+if not torch.cuda.is_available():
+    print("\n[ERROR] GPU not detected!")
+    print("This script requires a GPU")
+    print("Please switch your Colab runtime to a T4 GPU and rerun.")
+    sys.exit(1)
+print("CUDA available: True. Proceeding...")
 
 
 import os

@@ -123,7 +123,8 @@ def compute_phase_budget(magnitude, masking_threshold, sr=16000, gamma=0.1, alph
     # 3. Low-frequency weighting g(k)
     # Increase sensitivity below k0 ~ 1kHz
     k0 = 1000.0 
-    g_k = 1.0 / (1.0 + torch.exp(-(freqs - k0) / tau))
+#    g_k = 1.0 / (1.0 + torch.exp(-(freqs - k0) / tau))
+    g_k = 1.0 / (1.0 + torch.exp((freqs - k0) / tau))
     g_k = g_k.view(1, -1, 1) # Broadcastable to (batch, freq, 1)
     
     # Compute Sigma
@@ -219,3 +220,6 @@ def phasecloak_attack(x, asr_model, processor, target_text, gamma=0.1, n_iters=1
     final_x_adv = istft_synthesis(mag, phase, best_delta, n_fft, hop_length, length=x.shape[-1])
     
     return final_x_adv.detach(), best_delta
+    
+    
+    

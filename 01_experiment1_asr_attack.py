@@ -3,7 +3,63 @@
 #              and Partial Success Rate (WER < 20%) on the LibriSpeech test-clean dataset.
 #              Tests three levels of imperceptibility parameter gamma (loose, moderate, strict).
 #              Features local disk caching, state checkpointing, and Google Drive syncing.
-#  requires jiwer. pip install
+#              Requires jiwer. Install with: pip install jiwer
+#
+# === INPUT ===
+#   - Google Drive must be mounted at /content/drive
+#   - Dataset: LibriSpeech test-clean.tar.gz located at /content/drive/MyDrive/datasets/LibriSpeech/test-clean.tar.gz
+#   - Project directory: /content/drive/MyDrive/paper/PhaseCloak (created automatically)
+#   - Model: Whisper-small (downloaded from HuggingFace on first run)
+#   - Hyperparameters:
+#       * GAMMAS: {"strict": 0.01, "moderate": 0.05, "loose": 0.10}
+#       * MAX_PGD_ITERATIONS: 100
+#       * TARGET_WER_THRESHOLD: 0.20 (for partial success classification)
+#       * SAMPLE_RATE: 16000 Hz
+#       * Random seed: 42 (for reproducibility)
+#
+# === OUTPUT ===
+#   - Checkpoint files: checkpoint_exp1_{gamma_name}.json (saved every 10 utterances)
+#   - Summary files: summary_exp1_{gamma_name}.json (final metrics per gamma level)
+#   - Console output: Progress bars, per-gamma summary metrics including:
+#       * ASR_succ_rate: Exact match attack success rate (WER = 0.0)
+#       * partial_succ_rate: Partial success rate (WER < 20%)
+#       * avg_pgd_iterations: Average iterations until convergence
+#   - All outputs are saved to Google Drive for persistence across sessions
+#
+# === GPU REQUIREMENT ===
+#   - YES, GPU is strongly recommended
+#   - Falls back to CPU if CUDA is unavailable (significantly slower)
+#   - Uses: torch.device("cuda" if torch.cuda.is_available() else "cpu")
+#
+# === PROGRAM STEPS ===
+#   Step 1: Mount Google Drive (if not already mounted)
+#   Step 2: Define configuration constants and file paths
+#   Step 3: Define helper functions:
+#           3a. setup_local_data() - Copies and extracts dataset from Drive to local Colab disk
+#           3b. load_checkpoint() - Restores previous run state after disconnection
+#           3c. save_checkpoint() - Saves current progress with sync to Drive
+#           3d. get_librispeech_files() - Walks directory to collect .flac paths and transcripts
+#   Step 4: Define PhaseCloak PGD attack core (run_phasecloak_pgd)
+#           - Placeholder implementation with mock convergence for structural testing
+#           - Will be fully implemented with STFT gradient hooks in subsequent modules
+#   Step 5: Main execution:
+#           5a. Setup local data (copy+extract test-clean dataset)
+#           5b. Initialize device (GPU if available)
+#           5c. Load Whisper-small model and processor from HuggingFace
+#           5d. Load dataset and seed random for consistent target selection
+#           5e. For each gamma level (strict, moderate, loose):
+#               5e1. Load checkpoint or start fresh
+#               5e2. Iterate through dataset starting from checkpoint index
+#               5e3. For each utterance:
+#                    - Load audio and resample to 16kHz
+#                    - Select random target transcription (different from original)
+#                    - Execute PhaseCloak PGD attack
+#                    - Record: exact_match, wer, partial_success, iterations
+#               5e4. Save checkpoint every 10 utterances
+#               5e5. Compute summary metrics (ASR rate, partial rate, avg iterations)
+#               5e6. Save summary JSON to Drive
+#   Step 6: Print final results for all gamma levels
+#
 # Change Log:
 #   - ver 1.0 Initial implementation of Experiment 1 pipeline with Colab fault-tolerance.
 #   - ver 1.1 local disk caching, state checkpointing, and Google Drive syncing

@@ -4,14 +4,116 @@
 #              Wires the STFT core, psychoacoustic budgeting, and differentiable 
 #              Whisper frontend into a functional PGD loop. Tracks loss convergence
 #              and rigorously checks magnitude preservation and budget invariants.
+#
+# === INPUT ===
+#   - Google Drive must be mounted at /content/drive
+#   - Dataset: LibriSpeech test-clean.tar.gz located at /content/drive/MyDrive/datasets/LibriSpeech/test-clean.tar.gz
+#   - Project directory: /content/drive/MyDrive/paper/PhaseCloak (must contain 02_phasecloak_core.py and 03_whisper_diff_frontend.py)
+#   - Prerequisite modules: 02_phasecloak_core.py and 03_whisper_diff_frontend.py must be run first in Colab
+#   - Single utterance: First .flac file found in test-clean dataset (any speaker/chapter)
+#   - Hyperparameters:
+#       * n_fft: 400 (STFT window size)
+#       * hop_length: 160 (STFT hop length)
+#       * gamma_loose: 0.5 (maximum phase perturbation budget, fully open to prove attack works)
+#       * n_iters: 500 (PGD iterations)
+#       * learning_rate: 0.1 (Adam optimizer learning rate)
+#       * lambda_reg: 0.0 (perceptual regularizer disabled to unstick ASR loss)
+#       * target_text: "TESTING PHASE CLOAK IS WORKING PERFECTLY ON THIS SPECIFIC AUDIO FILE"
+#       * Report progress every 10 iterations
+#
+# === OUTPUT ===
+#   - Console output showing:
+#       * Original transcription from LibriSpeech
+#       * Target transcription (adversarial target text)
+#       * Per-iteration progress: Total Loss, ASR Loss, Gradient Norm (every 10 iterations)
+#       * Final adversarial transcription after attack
+#   - Validation checks printed:
+#       * Check 1: Transcription change status (PASS/WARN)
+#       * Check 2: Phase projection enforcement (max_delta_ratio <= 1.0)
+#       * Check 3: Magnitude preservation (relative error < 5%)
+#   - No files saved to disk (all outputs are console-based)
+#
+# === GPU REQUIREMENT ===
+#   - YES, GPU is strongly recommended for gradient computation and ASR model inference
+#   - Falls back to CPU if CUDA is unavailable (significantly slower)
+#   - Uses: torch.device("cuda" if torch.cuda.is_available() else "cpu")
+#   - All tensors and models are moved to the selected device
+#
+# === PROGRAM STEPS ===
+#   Step 1: Mount Google Drive (if not already mounted)
+#   Step 2: Dynamic Module Loading
+#           2a. Check if functions already in Colab memory (from previous cell execution)
+#           2b. If not, load from disk: 02_phasecloak_core.py and 03_whisper_diff_frontend.py
+#           2c. Import specific functions: stft_analysis, istft_synthesis, 
+#               compute_masking_threshold, compute_phase_budget, WhisperDifferentiableFrontend
+#   Step 3: Self-Contained Dataset Setup
+#           3a. Check if local dataset exists at /content/local_data/LibriSpeech/test-clean
+#           3b. If missing, copy test-clean.tar.gz from Drive to local disk
+#           3c. Extract tar.gz archive to LOCAL_DATA_ROOT
+#           3d. Remove tar file to save disk space
+#   Step 4: Load Single Utterance
+#           4a. Walk LibriSpeech test-clean directory recursively
+#           4b. Find first .flac file
+#           4c. Read corresponding .txt transcript (match file ID)
+#           4d. Load audio and resample to 16000 Hz if needed
+#           4e. Return waveform tensor and original text
+#   Step 5: Initialize Models and Frontend
+#           5a. Load WhisperProcessor and WhisperForConditionalGeneration from HuggingFace
+#           5b. Move ASR model to device
+#           5c. Instantiate WhisperDifferentiableFrontend on device
+#   Step 6: STFT Analysis and Psychoacoustic Budget
+#           6a. Compute magnitude (mag) and phase (phase) using stft_analysis()
+#           6b. Detach mag and phase (no gradients needed for these)
+#           6c. Compute masking threshold from magnitude spectrum
+#           6d. Compute delta_max (phase perturbation budget) with gamma_loose=0.5
+#   Step 7: PGD Optimization Loop (500 iterations)
+#           7a. Initialize phase_delta (requires_grad=True) with zeros
+#           7b. Initialize Adam optimizer (lr=0.1)
+#           7c. For each iteration:
+#               7c1. Zero gradients
+#               7c2. Differentiable synthesis: istft_synthesis(mag, phase, phase_delta)
+#               7c3. Extract features: diff_frontend(x_adv) -> log-mel spectrogram
+#               7c4. ASR forward pass: asr_model(input_features=log_mel, labels=target_tokens)
+#               7c5. Compute total_loss = loss_asr + lambda_reg * loss_percep (lambda=0)
+#               7c6. Backpropagate: total_loss.backward()
+#               7c7. Update phase_delta with sign gradient
+#               7c8. Project phase_delta to [-delta_max, delta_max]
+#               7c9. Print progress every 10 iterations
+#   Step 8: Post-Optimization Validation Checks
+#           8a. Synthesize final adversarial waveform with final phase_delta
+#           8b. Check 1 - Transcription Change:
+#               - Feed final adv waveform to standard Whisper processor
+#               - Generate transcription with model.generate()
+#               - Compare with original transcription
+#               - Print PASS if changed, WARN if unchanged
+#           8c. Check 2 - Phase Projection Enforcement:
+#               - Compute max_delta_ratio = max(|phase_delta| / delta_max)
+#               - Print PASS if ratio <= 1.0001 (within numerical tolerance)
+#               - Print FAIL if budget exceeded
+#           8d. Check 3 - Magnitude Preservation:
+#               - Compute STFT of final adversarial waveform
+#               - Calculate relative error: ||mag - mag_adv||_F / ||mag||_F
+#               - Print PASS if rel_error < 5% (Overlap-Add consistency tolerance)
+#               - Print FAIL if magnitude significantly altered
+#
+# === KEY DESIGN NOTES ===
+#   - Perceptual regularizer (lambda_reg) is disabled (set to 0.0) to prove the attack works
+#   - Gamma_loose=0.5 gives maximum phase freedom (sanity check configuration)
+#   - Target text is a short, distinct phrase to ease initial convergence
+#   - Progress reported every 10 iterations for debugging
+#   - Relative error used for magnitude check (better than absolute for varying audio levels)
+#   - Language parameter "en" and task "transcribe" passed to generate() to suppress HF warnings
+#   - Module loading checks memory first to avoid re-importing in Colab environment
+#   - Robust transcript reader matches file ID to ensure correct original text
+#
 # Change Log:
 #   - Version 1.0: Initial integration script based on Option A specs.
 #   - Version 1.1: Added Drive mounting and self-contained dataset extraction logic.
 #   - Version 1.2: Fixed module import logic using importlib.
 #   - Version 1.3: Added memory check. Gracefully skips disk import if the functions 
 #                  are already loaded in the active Colab notebook session.
-#   - version 1.4 : Fixed The Transcript Reader, remove the regularizer, shorten the target, and open the budget to full $\pi$ to prove the model can be fooled , Silences the warnings by passing language parameters, and fix the magnitude check to use relative error.
-#   - version 1.5 : set gamma_loose = 0.5, n_iters = 500, target_text = "TESTING PHASE CLOAK IS WORKING PERFECTLY ON THIS SPECIFIC AUDIO FILE", report progress every 10 iterations
+#   - Version 1.4: Fixed The Transcript Reader, remove the regularizer, shorten the target, and open the budget to full $\\pi$ to prove the model can be fooled, Silences the warnings by passing language parameters, and fix the magnitude check to use relative error.
+#   - Version 1.5: set gamma_loose = 0.5, n_iters = 500, target_text = "TESTING PHASE CLOAK IS WORKING PERFECTLY ON THIS SPECIFIC AUDIO FILE", report progress every 10 iterations
 #
 # PRE-REQUISITES: run 02_phasecloak_core.py and 03_whisper_diff_frontend.py before running this program
 

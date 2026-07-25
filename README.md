@@ -14,7 +14,7 @@ PhaseCloak is a framework for generating targeted, intelligibility-preserving ad
 ```bash
 pip install torch torchaudio transformers jiwer pesq pystoi pandas matplotlib numpy pyroomacoustics tqdm
 ```
-(`pyroomacoustics` is only needed for `14`; `tqdm` is only needed for `16`'s FTP backup.)
+(`pyroomacoustics` is only needed for `14`)
 
 ---
 ## Data & Reproducibility (`data/` folder)
